@@ -8,7 +8,7 @@ import torch
 from safetensors.numpy import save_file
 
 from quant.kl_eval.loaders import MLXAdapter, resolve_adapter
-from quant.kl_eval.loaders.mlx_tcq import PAIR1, TILE_SCALE, tcq_weight, trellis_dense
+from quant.kl_eval.loaders.mlx_tcq import PAIR1, SPEC1, TILE_SCALE, tcq_weight, trellis_dense
 
 M32 = 0xFFFFFFFF
 
@@ -36,7 +36,20 @@ def _lane_ref(w, l, n):
     return v
 
 
-def _dense_ref(t, n):
+def _lane_ref_spec1(w, l, n):
+    """SPEC1: weight i of the tile has its own 16-bit window, read bit by bit; lane l holds weights 8l..8l+7."""
+    mult, mask = SPEC1[n]
+    bits = [int(x) >> (31 - b) & 1 for x in w for b in range(32)]
+    v = []
+    for i in range(8 * l, 8 * l + 8):
+        end = ((i + 1) * n) // 16
+        st = int("".join(str(bits[(end - 16 + b) % (16 * n)]) for b in range(16)), 2)
+        a, b = _h2(((st * mult) & M32) & mask)
+        v.append(np.float16(a + b))
+    return [(v[2 * j], v[2 * j + 1]) for j in range(4)]
+
+
+def _dense_ref(t, n, lane=_lane_ref):
     """dense() kernel: [OP, IT, 2, n/2] -> [IT*16, OP*32]."""
     op, it = t.shape[:2]; L = op * 32; out = np.zeros((it * 16, L), np.float32)
     for o in range(op):
@@ -44,7 +57,7 @@ def _dense_ref(t, n):
             for p in range(2):
                 for l in range(32):
                     r, c = (l % 4) * 2, l // 4
-                    for j, (x, y) in enumerate(_lane_ref(t[o, i, p], l, n)):
+                    for j, (x, y) in enumerate(lane(t[o, i, p], l, n)):
                         row, col = i * 16 + r + (j % 2) * 8, o * 32 + p * 16 + c + (j // 2) * 8
                         out[row, col] = np.float16(x * np.float16(TILE_SCALE))
                         out[row + 1, col] = np.float16(y * np.float16(TILE_SCALE))
@@ -56,6 +69,12 @@ def test_trellis_dense_matches_lane_transcription(n):
     rng = np.random.default_rng(n)
     t = rng.integers(0, 2**32, size=(2, 3, 2, n // 2), dtype=np.uint64).astype(np.uint32)
     assert np.array_equal(trellis_dense(t, n), _dense_ref(t, n))
+
+
+@pytest.mark.parametrize("n", [16, 40, 56, 64, 72, 98, 128])
+def test_spec1_matches_bitwise_transcription(n):
+    t = np.random.default_rng(n).integers(0, 2**32, size=(2, 2, 2, n // 2), dtype=np.uint64).astype(np.uint32)
+    assert np.array_equal(trellis_dense(t, n, codebook="spec1-w16"), _dense_ref(t, n, _lane_ref_spec1))
 
 
 def _had(n):
@@ -132,6 +151,35 @@ def test_matches_metal_decoder_on_real_tile():
     assert hashlib.sha256(C.tobytes()).hexdigest() == _METAL_TILE_SHA256
 
 
+# Two random 4.5-bit SPEC1 tiles, with the sha256 of the float16 values that Sushi's own Zig decoder
+# (src/trellis/sources/expert_trellis.zig, decodeTile, table spec1-w16) returns for them.
+_SPEC1_TILE_WORDS = [
+    0xBAA9A12A, 0x547FB01F, 0x7CBCEB58, 0x0E61AC7C, 0xC7286BC8, 0xC9D2C87B, 0xB71E96D2, 0x30D9AE1B,
+    0x28BEA6DD, 0xB705966A, 0x9A64D5F1, 0x6654FA2F, 0x1AFE59E8, 0x89A03980, 0x223101F2, 0xCB873D1C,
+    0x3A5367E5, 0x8986D8FF, 0xDA8DDA08, 0xE7731984, 0x90C9756A, 0x523DCC5D, 0x5FBD2E7A, 0xBC73DD7A,
+    0xD6CD2C95, 0x9833C1BC, 0x91C013BF, 0xEDF74424, 0x5330378E, 0x7AC66A4A, 0x1E957800, 0x3EE3E8A2,
+    0x13537F88, 0x0824486C, 0x66419DA6, 0x08C0BBD7, 0xA1FCB1DC, 0x15C9A8F3, 0xA280E42B, 0x776DF463,
+    0x14462CAF, 0x9A287DA1, 0x7E260E18, 0xA327BA0C, 0x24A82A0E, 0x22D44023, 0xC95E7D82, 0x7CCB0D00,
+    0x88439AAB, 0x6B97A72B, 0x7DEABAE5, 0x73E2F4AC, 0x1843515A, 0xB942469D, 0xF932F6E2, 0xD83F7353,
+    0x0D1FAC84, 0x08CD6B03, 0x177169F3, 0x9CF12FA4, 0x91D020AA, 0x999D7484, 0x11EACA49, 0x27F4035B,
+    0xB753A7C1, 0x5F2949F4, 0x7FB506F7, 0x06B49B61, 0xD6404774, 0x68BB28C2, 0xA0852CA2, 0xDAF4A0CC]
+_SPEC1_TILE_SHA256 = "af1855a61785a04774573f03eba3e493d8209f80569444f22dd8109e8e2aa6aa"
+
+
+def test_spec1_matches_sushi_decoder():
+    import hashlib
+    assert SPEC1[72] == (0x84081F91, 0x8FFE8FD4)
+    C = trellis_dense(np.array(_SPEC1_TILE_WORDS, np.uint32).reshape(1, 1, 2, 36), codebook="spec1-w16")
+    assert hashlib.sha256(C.astype(np.float16).tobytes()).hexdigest() == _SPEC1_TILE_SHA256
+
+
+def test_spec1_table_matches_the_published_digest():
+    """Sushi pins each table by the first 8 hex digits of sha256 over "<n>,<multiplier>,<mask>" lines."""
+    import hashlib
+    text = "".join(f"{n},{mult:08x},{mask:08x}\n" for n, (mult, mask) in sorted(SPEC1.items()))
+    assert sorted(SPEC1) == list(range(16, 129, 2)) and hashlib.sha256(text.encode()).hexdigest()[:8] == "a8acacfc"
+
+
 def _tcq_ckpt(tmp_path, *, trellis_cfg=True, scale_dtype=torch.float32):
     from safetensors.torch import save_file as save_pt
     rng = np.random.default_rng(3)
@@ -156,6 +204,40 @@ def test_bf16_rotation_vectors_are_read(tmp_path):
     W = MLXAdapter(tmp_path).load_tensor(f"{mod}.weight", dtype=torch.float32)
     ref = tcq_weight(t, suh.to(torch.bfloat16).float(), svh.to(torch.bfloat16).float(), n=32, dtype=torch.float32)
     assert torch.equal(W, ref)
+
+
+def _set_config(tmp_path, **kv):
+    cfg = json.loads((tmp_path / "config.json").read_text())
+    (tmp_path / "config.json").write_text(json.dumps({**cfg, **kv}))
+
+
+def test_adapter_reads_the_codebook_from_config(tmp_path):
+    mod, t, suh, svh = _tcq_ckpt(tmp_path)
+    load = lambda: MLXAdapter(tmp_path).load_tensor(f"{mod}.weight", dtype=torch.float32)
+    pair1 = load()
+    _set_config(tmp_path, trellis_codebook="pair1-w16")
+    assert torch.equal(load(), pair1)
+    _set_config(tmp_path, trellis_codebook="spec1-w16")
+    spec1 = load()
+    assert torch.equal(spec1, tcq_weight(t, suh, svh, n=32, codebook="spec1-w16", dtype=torch.float32))
+    assert not torch.equal(spec1, pair1)
+
+
+@pytest.mark.parametrize("book", ["spec1-w15", "", None, 1, ["spec1-w16"]])
+def test_unknown_codebook_is_refused(tmp_path, book):
+    _tcq_ckpt(tmp_path)
+    _set_config(tmp_path, trellis_codebook=book)
+    with pytest.raises(ValueError, match="trellis_codebook"):
+        MLXAdapter(tmp_path)
+
+
+def test_rate_outside_the_codebook_is_refused():
+    t = np.zeros((4, 8, 2, 36), np.uint32)   # 4.5 bits: SPEC1 only
+    assert tuple(tcq_weight(t, np.ones(128), np.ones(128), codebook="spec1-w16").shape) == (128, 128)
+    with pytest.raises(ValueError, match="no pair1-w16 constants"):
+        tcq_weight(t, np.ones(128), np.ones(128))
+    with pytest.raises(ValueError, match="unknown TCQ codebook"):
+        tcq_weight(t, np.ones(128), np.ones(128), codebook="spec1")
 
 
 def test_tcq_module_missing_from_trellis_config_is_refused(tmp_path):

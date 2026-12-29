@@ -27,7 +27,7 @@ from safetensors import safe_open
 
 from ..inspect_quant import local_files, one_variant, select_safetensors, st_report
 from .base import EVAL_BACKEND_DEQUANT_REF, AdapterSpec, QuantAdapter
-from .mlx_tcq import tcq_weight
+from .mlx_tcq import CODEBOOKS, DEFAULT_CODEBOOK, tcq_weight
 from .utq_adapter import _check_safe_rel_path, _selected_shards_and_index, _variant_config_dirs
 
 MLX_AFFINE_BITS: frozenset[int] = frozenset({2, 3, 4, 5, 6, 8})
@@ -177,6 +177,14 @@ def mlx_trellis_config(ckpt_dir: Path) -> dict[str, int]:
     return out
 
 
+def mlx_trellis_codebook(ckpt_dir: Path) -> str:
+    """TCQ codebook from config.json ``"trellis_codebook"``; checkpoints without the key use PAIR1."""
+    book = _config(ckpt_dir).get("trellis_codebook", DEFAULT_CODEBOOK)
+    if not isinstance(book, str) or book not in CODEBOOKS:
+        raise ValueError(f'config.json "trellis_codebook" {book!r} is not supported; known: {sorted(CODEBOOKS)}')
+    return book
+
+
 def _has_mlx_tensors(keys: set[str]) -> bool:
     """MLX affine layout: some ``X.weight`` with a sibling ``X.scales``, and no AWQ/GPTQ-style packed tensors."""
     if any(k.endswith(_FOREIGN_QUANT_SUFFIXES) for k in keys):
@@ -229,6 +237,7 @@ class MLXAdapter(QuantAdapter):
         if not self._q:
             raise ValueError("config.json has no MLX quantization block (bits + group_size, no quant_method)")
         self._trellis = mlx_trellis_config(cfg_dir)
+        self._codebook = mlx_trellis_codebook(cfg_dir) if self._trellis else DEFAULT_CODEBOOK
         self._tcq_shapes = {k: tuple(int(d) for d in v) for k, v in (tcq_shapes or {}).items()}
         self._dequant_fn = dequant_fn
         raw, owners = select_safetensors(files, variant)
@@ -342,8 +351,8 @@ class MLXAdapter(QuantAdapter):
             return self._read_raw(e["key"]).to(device=device, dtype=dtype)
         if e["kind"] == "tcq":
             p = {role: self._read_raw(k, packed=(role == "trellis")) for role, k in e["parts"].items()}
-            return tcq_weight(p["trellis"], p["suh"], p["svh"], n=e["n"], shape=self._tcq_shapes.get(name),
-                              device=device, dtype=dtype)
+            return tcq_weight(p["trellis"], p["suh"], p["svh"], n=e["n"], codebook=self._codebook,
+                              shape=self._tcq_shapes.get(name), device=device, dtype=dtype)
         parts = {role: self._read_raw(k, packed=(role == "weight")) for role, k in e["parts"].items()}
         if e["kind"] == "custom":
             return self._dequant_fn(parts, {"bits": e["bits"], "group_size": e["group_size"], "mode": e["mode"]},
